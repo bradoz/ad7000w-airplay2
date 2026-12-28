@@ -1,0 +1,1460 @@
+diff --git a/src/net/mdns.rs b/src/net/mdns.rs
+index f72b516..013bde5 100644
+--- a/src/net/mdns.rs
++++ b/src/net/mdns.rs
+@@ -134,6 +134,20 @@ impl AirPlayServiceInfo {
+         }
+     }
+ 
++    /// The records while a sender plays that others can control: its `group`, and whether the leader is in it.
++    #[cfg(feature = "ap2-core")]
++    pub(crate) fn relaying(mut self, group: Option<&str>, leader: bool) -> Self {
++        for (k, v) in &mut self.airplay_txt {
++            match (k.as_str(), group) {
++                ("gid", Some(g)) => *v = g.to_string(),
++                ("gcgl", _) => *v = u8::from(leader).to_string(),
++                _ => {}
++            }
++        }
++        self.airplay_txt.push(("isGroupLeader".into(), "0".into()));
++        self
++    }
++
+     /// Create AP2 service info with full AirPlay 2 feature flags.
+     /// `pk_hex` is the hex-encoded Ed25519 public key, `pi` is the pairing identifier (UUID); `features`,
+     /// `status_flags` and `access_level` (`acl`: who may play) as the receiver advertises them now.
+@@ -196,8 +210,9 @@ impl AirPlayServiceInfo {
+             ("model".into(), identity.model.clone()),
+             ("protovers".into(), AP2_PROTOVERS.into()),
+             ("pi".into(), pi.into()),
+-            // the pairing service identifier: the Home app finds its accessory's records by it
+-            ("psi".into(), pi.into()),
++            // the pairing service identifier: the Home app finds its accessory's records by it. In capitals: only
++            // then it shows what plays, and controls (Shairport Sync 5.9)
++            ("psi".into(), pi.to_uppercase()),
+             ("pk".into(), pk_hex.into()),
+             ("srcvers".into(), AP2_SRCVERS.into()),
+             ("vv".into(), "2".into()),
+@@ -715,7 +730,12 @@ mod tests {
+         assert_eq!(find("model"), Some("AppleTV2,1"));
+         assert_eq!(find("protovers"), Some("1.1"));
+         assert!(find("pi").is_some());
+-        assert_eq!(find("psi"), find("pi"), "psi: the pi");
++        assert_eq!(
++            find("psi").map(str::to_lowercase).as_deref(),
++            find("pi"),
++            "psi: the pi"
++        );
++        assert_ne!(find("psi"), find("pi"), "in capitals");
+         assert!(find("pk").is_some());
+         assert_eq!(find("vv"), Some("2"));
+     }
+diff --git a/src/raop/config.rs b/src/raop/config.rs
+index 77b3003..91a09ff 100644
+--- a/src/raop/config.rs
++++ b/src/raop/config.rs
+@@ -132,6 +132,10 @@ pub(crate) const AP2_STATUS_ONE_TIME_PAIRING_REQUIRED: u32 = 1 << 9;
+ #[cfg(feature = "ap2-core")]
+ pub(crate) const AP2_STATUS_DEVICE_SETUP_FOR_HK_ACCESS_CONTROL: u32 = 1 << 10;
+ 
++/// AP2 status flag (bit 11): others can control what plays, through the receiver.
++#[cfg(feature = "ap2-core")]
++pub(crate) const AP2_STATUS_RELAY: u32 = 1 << 11;
++
+ /// Build AP2 statusFlags for the selected pairing mode.
+ ///
+ /// Matches the flag *structure* real Apple TVs advertise (`flags=0x18644` =
+diff --git a/src/raop/connection.rs b/src/raop/connection.rs
+index 81faabe..cf6bc3e 100644
+--- a/src/raop/connection.rs
++++ b/src/raop/connection.rs
+@@ -76,6 +76,9 @@ pub(crate) struct RaopShared {
+     pub(crate) hls_handler: Option<Arc<dyn crate::raop::hls::HlsHandler>>,
+     /// Every connection and the stream it plays
+     pub(crate) sessions: crate::raop::sessions::Sessions,
++    /// Others' remote control of what plays here
++    #[cfg(feature = "ap2-core")]
++    pub(crate) relay: crate::raop::relay::Relay,
+     /// Woken when what the mDNS records say changed (`reannounce`)
+     #[cfg(feature = "ap2-core")]
+     pub(crate) records_changed: tokio::sync::Notify,
+@@ -90,6 +93,11 @@ impl RaopShared {
+             self.pin.is_some(),
+             self.pairing_store.has_any_pairing(),
+         );
++        let flags = if self.relay.group().is_some() {
++            flags | crate::raop::config::AP2_STATUS_RELAY
++        } else {
++            flags
++        };
+         if self.home_configuration().access_control {
+             flags | crate::raop::config::AP2_STATUS_DEVICE_SETUP_FOR_HK_ACCESS_CONTROL
+         } else {
+@@ -198,6 +206,10 @@ fn new_raop_connection(
+         mr_supported: Arc::default(),
+         #[cfg(feature = "ap2-core")]
+         tasks: Vec::new(),
++        #[cfg(feature = "ap2-core")]
++        controls: None,
++        #[cfg(feature = "ap2-core")]
++        control_streams: 0,
+         #[cfg(feature = "video")]
+         ekey: None,
+         #[cfg(feature = "video")]
+@@ -249,6 +261,10 @@ struct RaopConnectionHandler {
+ 
+ impl Drop for RaopConnectionHandler {
+     fn drop(&mut self) {
++        #[cfg(feature = "ap2-core")]
++        if self.conn.shared.relay.gone(self.conn.id) {
++            self.conn.shared.reannounce();
++        }
+         self.conn.shared.sessions.close(self.conn.id);
+         if self.conn.session {
+             self.conn.shared.handler.on_session_end(&self.remote_addr);
+diff --git a/src/raop/event_channel.rs b/src/raop/event_channel.rs
+index 7a43b28..f57255c 100644
+--- a/src/raop/event_channel.rs
++++ b/src/raop/event_channel.rs
+@@ -4,7 +4,7 @@
+ //! All traffic is encrypted with ChaCha20-Poly1305 using HKDF-derived keys.
+ 
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ use tokio::net::TcpStream;
+ use tokio::sync::mpsc;
+@@ -19,7 +19,8 @@ pub(crate) struct EventSender {
+     // Holding this keeps the mpsc open for the connection's lifetime (stored in `RaopConnection::event_sender`);
+     // what goes in is sent to the sender, in order (the `updateInfo` queued at SETUP first).
+     tx: mpsc::UnboundedSender<Vec<u8>>,
+-    cseq: Arc<AtomicU32>, // our requests' CSeq (`updateInfo` is 0)
++    cseq: Arc<AtomicU32>,      // our requests' CSeq (`updateInfo` is 0)
++    waiting: Arc<AtomicUsize>, // bytes queued and not yet sent
+ }
+ 
+ impl EventSender {
+@@ -28,11 +29,27 @@ impl EventSender {
+         Self {
+             tx,
+             cseq: Arc::new(AtomicU32::new(1)),
++            waiting: Arc::default(),
+         }
+     }
+ 
++    /// The bytes queued and not yet sent.
++    pub(crate) fn waiting(&self) -> usize {
++        self.waiting.load(Ordering::Relaxed)
++    }
++
++    /// `n` queued bytes were sent (messages put in before the sender was made are not counted).
++    fn sent(&self, n: usize) {
++        let _ = self
++            .waiting
++            .try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
++                Some(w.saturating_sub(n))
++            });
++    }
++
+     /// Push a message to the controller over the encrypted AP2 event channel.
+     pub(crate) fn send(&self, data: Vec<u8>) -> Result<(), NetworkError> {
++        self.waiting.fetch_add(data.len(), Ordering::Relaxed);
+         self.tx
+             .send(data)
+             .map_err(|_| NetworkError::Mdns("event channel closed".into()))
+@@ -40,8 +57,17 @@ impl EventSender {
+ 
+     /// A `POST /command` to the sender (remote-control commands, volume).
+     pub(crate) fn post_command(&self, command: &plist::Dictionary) -> Result<(), NetworkError> {
++        self.post_command_on(command, None)
++    }
++
++    /// A `POST /command` that belongs to a remote control `stream`.
++    pub(crate) fn post_command_on(
++        &self,
++        command: &plist::Dictionary,
++        stream: Option<u32>,
++    ) -> Result<(), NetworkError> {
+         let cseq = self.cseq.fetch_add(1, Ordering::Relaxed);
+-        let msg = command_message(command, cseq)
++        let msg = stream_message(command, cseq, stream)
+             .ok_or_else(|| NetworkError::Mdns("command doesn't serialize".into()))?;
+         self.send(msg)
+     }
+@@ -49,10 +75,15 @@ impl EventSender {
+ 
+ /// A `POST /command` request with a binary plist body, as the event channel carries them.
+ pub(crate) fn command_message(command: &plist::Dictionary, cseq: u32) -> Option<Vec<u8>> {
++    stream_message(command, cseq, None)
++}
++
++fn stream_message(command: &plist::Dictionary, cseq: u32, stream: Option<u32>) -> Option<Vec<u8>> {
+     let mut body = Vec::new();
+     plist::to_writer_binary(&mut body, command).ok()?;
++    let stream = stream.map_or(String::new(), |s| format!("X-Apple-StreamID: {s}\r\n"));
+     let mut msg = format!(
+-        "POST /command RTSP/1.0\r\nContent-Length: {}\r\nContent-Type: application/x-apple-binary-plist\r\nCSeq: {cseq}\r\n\r\n",
++        "POST /command RTSP/1.0\r\nContent-Length: {}\r\n{stream}Content-Type: application/x-apple-binary-plist\r\nCSeq: {cseq}\r\n\r\n",
+         body.len()
+     )
+     .into_bytes();
+@@ -69,18 +100,24 @@ impl EventChannel {
+         stream: TcpStream,
+         channel: EncryptedChannel,
+         cmd_rx: mpsc::UnboundedReceiver<Vec<u8>>,
++        sender: &EventSender,
+     ) {
+-        Self::handle(stream, channel, cmd_rx).await;
++        Self::handle(stream, channel, cmd_rx, sender).await;
+     }
+ 
+     async fn handle(
+         mut stream: TcpStream,
+         mut channel: EncryptedChannel,
+         mut cmd_rx: mpsc::UnboundedReceiver<Vec<u8>>,
++        sender: &EventSender,
+     ) {
+         let mut buf = vec![0u8; 4096];
+         let mut encrypted_buf = Vec::new();
++        // one request at a time, as the answers say what is allowed next: messages on a remote control session that is
++        // not yet accepted are refused. Not for ever: some senders do not answer.
++        let mut answer_by: Option<tokio::time::Instant> = None;
+         loop {
++            let late = answer_by;
+             tokio::select! {
+                 result = stream.read(&mut buf) => {
+                     match result {
+@@ -94,6 +131,12 @@ impl EventChannel {
+                                     if !plain.is_empty() {
+                                         // the sender's answers to our requests (`RTSP/1.0 200 OK`)
+                                         let first = plain.split(|&b| b == b'\r').next().unwrap_or(&[]);
++                                        if first.starts_with(b"RTSP/1.") {
++                                            answer_by = None;
++                                        }
++                                        if first.starts_with(b"RTSP/1.0 4") || first.starts_with(b"RTSP/1.0 5") {
++                                            warn!(line = %String::from_utf8_lossy(first), "refused on the event channel");
++                                        }
+                                         debug!(len = plain.len(), line = %String::from_utf8_lossy(first), "Event channel message received");
+                                     }
+                                 }
+@@ -105,15 +148,23 @@ impl EventChannel {
+                         Err(e) => { warn!("Event channel read error: {e}"); break; }
+                     }
+                 }
+-                Some(data) = cmd_rx.recv() => {
++                () = async { tokio::time::sleep_until(late.unwrap()).await }, if late.is_some() => {
++                    debug!("no answer on the event channel");
++                    answer_by = None;
++                }
++                Some(data) = cmd_rx.recv(), if answer_by.is_none() => {
++                    answer_by = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+                     debug!(len = data.len(), "Sending on event channel");
++                    let len = data.len();
+                     let encrypted = match channel.encrypt_ctx.encrypt(&data) {
+                         Ok(e) => e,
+                         Err(e) => { warn!("Event channel encrypt error: {e}"); break; }
+                     };
++                    drop(data); // artwork: not twice in memory
+                     if let Err(e) = stream.write_all(&encrypted).await {
+                         warn!("Event channel write error: {e}"); break;
+                     }
++                    sender.sent(len);
+                 }
+             }
+         }
+diff --git a/src/raop/handlers_ap1.rs b/src/raop/handlers_ap1.rs
+index 68ccbcc..433d919 100644
+--- a/src/raop/handlers_ap1.rs
++++ b/src/raop/handlers_ap1.rs
+@@ -73,6 +73,12 @@ pub(crate) struct RaopConnection {
+     /// Tasks that end with the connection: the event channel, a data channel's wait
+     #[cfg(feature = "ap2-core")]
+     pub(crate) tasks: Vec<crate::util::OwnedTask>,
++    /// A remote-control-only connection: its event channel
++    #[cfg(feature = "ap2-core")]
++    pub(crate) controls: Option<crate::raop::event_channel::EventSender>,
++    /// The remote control streams (type 130) it set up
++    #[cfg(feature = "ap2-core")]
++    pub(crate) control_streams: u32,
+     #[cfg(feature = "video")]
+     pub(crate) ekey: Option<[u8; 16]>,
+     #[cfg(feature = "video")]
+diff --git a/src/raop/handlers_ap2.rs b/src/raop/handlers_ap2.rs
+index f241648..b64100a 100644
+--- a/src/raop/handlers_ap2.rs
++++ b/src/raop/handlers_ap2.rs
+@@ -52,7 +52,6 @@ impl RaopConnection {
+     ) {
+         let peer = self.remote_socket.ip();
+         self.tasks.push(crate::util::OwnedTask::spawn(async move {
+-            let _sender = sender;
+             if let Some((stream, addr)) = crate::net::accept_from(&event_listener, peer).await {
+                 tracing::info!(%addr, "Event channel client connected");
+                 crate::net::keepalive(&stream);
+@@ -60,6 +59,7 @@ impl RaopConnection {
+                     stream,
+                     event_channel_cipher,
+                     rx,
++                    &sender,
+                 )
+                 .await;
+             }
+@@ -716,7 +716,7 @@ pub(crate) fn handle_info(
+     );
+     dict.insert(
+         "psi".into(),
+-        plist::Value::String(conn.shared.pairing_id.clone()),
++        plist::Value::String(conn.shared.pairing_id.to_uppercase()),
+     );
+     dict.insert(
+         "name".into(),
+@@ -971,7 +971,7 @@ fn setup_streams(
+ 
+     // Control port: streams that use one (realtime: retransmits) put their own; the others get a port nobody listens
+     // on, as the sender expects the key
+-    if !stream_resp.contains_key("controlPort") {
++    if !stream_resp.contains_key("controlPort") && conn.controls.is_none() {
+         let (ctrl_sock, ctrl_port) = bind_udp(bind_addr_for(conn))?;
+         drop(ctrl_sock);
+         stream_resp.insert(
+@@ -1083,6 +1083,7 @@ fn setup_initial(
+                     }
+ 
+                     let sender = crate::raop::event_channel::EventSender::from_tx(tx);
++                    conn.controls = Some(sender.clone());
+                     conn.spawn_event_channel(event_listener, event_channel_cipher, rx, sender);
+                 }
+             }
+@@ -1141,6 +1142,38 @@ fn setup_initial(
+                 .and_then(|v| v.as_string())
+                 .map(str::to_string);
+             tracing::debug!(?group, "AP2 remote control on the event channel");
++            let supports_relay = dict
++                .get("senderSupportsRelay")
++                .and_then(|v| v.as_boolean())
++                .unwrap_or(false);
++            let changed = if supports_relay {
++                let text = |key: &str| {
++                    dict.get(key)
++                        .and_then(|v| v.as_string())
++                        .map(str::to_string)
++                };
++                conn.shared.relay.set_source(
++                    conn.id,
++                    sender.clone(),
++                    crate::raop::relay::About {
++                        name: text("name").unwrap_or_default(),
++                        model: text("model").unwrap_or_default(),
++                        build: text("osBuildVersion").unwrap_or_default(),
++                        session: text("sessionCorrelationUUID"),
++                        group: group.clone(),
++                        leader: dict
++                            .get("groupContainsGroupLeader")
++                            .and_then(|v| v.as_boolean())
++                            .unwrap_or(false),
++                    },
++                );
++                true
++            } else {
++                conn.shared.relay.gone(conn.id)
++            };
++            if changed {
++                conn.shared.reannounce();
++            }
+             conn.shared.handler.on_remote_control(std::sync::Arc::new(
+                 crate::raop::Ap2RemoteControl::new(
+                     sender.clone(),
+@@ -1417,7 +1450,12 @@ fn setup_stream_rc(
+     stream0: &plist::Dictionary,
+     stream_resp: &mut plist::Dictionary,
+ ) -> Result<(), RtspError> {
+-    tracing::info!("Remote Control stream setup (type 130)");
++    conn.control_streams += 1;
++    let id = plist::Value::Integer(u64::from(conn.control_streams).into());
++    tracing::info!(
++        stream = conn.control_streams,
++        "Remote Control stream setup (type 130)"
++    );
+ 
+     // On PTP connections, type 130 is just acknowledged.
+     // On RC connections, it sets up an encrypted data channel.
+@@ -1432,10 +1470,10 @@ fn setup_stream_rc(
+             }
+         }));
+ 
+-        stream_resp.insert("streamID".into(), plist::Value::Integer(1_i64.into()));
++        stream_resp.insert("streamID".into(), id);
+         stream_resp.insert("dataPort".into(), plist::Value::Integer(data_port.into()));
+     } else {
+-        stream_resp.insert("streamID".into(), plist::Value::Integer(1_i64.into()));
++        stream_resp.insert("streamID".into(), id);
+     }
+     Ok(())
+ }
+@@ -1512,11 +1550,21 @@ fn setup_stream_video(
+ #[cfg(feature = "ap2-core")]
+ /// AP2 RECORD: start buffered audio playout.
+ pub(crate) fn handle_record(
+-    _conn: &mut RaopConnection,
++    conn: &mut RaopConnection,
+     _request: &HttpRequest,
+     response: &mut HttpResponse,
+ ) -> Handled {
+     tracing::debug!("RECORD");
++    if conn.shared.relay.is_source(conn.id) {
++        let (shared, id) = (conn.shared.clone(), conn.id);
++        conn.tasks.push(crate::util::OwnedTask::spawn(async move {
++            // an AirPort Express asks about this long after RECORD
++            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
++            shared
++                .relay
++                .greet(id, &shared.airplay_name, &shared.identity.model);
++        }));
++    }
+     response.add_header("Audio-Latency", "0");
+     Ok(None)
+ }
+@@ -1669,8 +1717,30 @@ pub(crate) fn handle_feedback(
+ pub(crate) fn handle_command(
+     conn: &mut RaopConnection,
+     request: &HttpRequest,
+-    _response: &mut HttpResponse,
++    response: &mut HttpResponse,
+ ) -> Handled {
++    let stream = request
++        .header("X-Apple-StreamID")
++        .and_then(|v| v.trim().parse::<u32>().ok());
++    if let Some(events) = &conn.controls {
++        // a controller's (an empty one keeps the connection alive)
++        if let Some(data) = request.data().and_then(crate::raop::relay::data_of) {
++            conn.shared.relay.from_controller(
++                conn.id,
++                stream.unwrap_or(1),
++                events,
++                &conn.close,
++                data,
++            );
++        }
++        return Ok(None);
++    }
++    if let Some(stream) = stream {
++        if let Some(data) = request.data().and_then(crate::raop::relay::data_of) {
++            conn.shared.relay.from_source(conn.id, stream, data);
++        }
++        return plist_reply(response, &plist::Dictionary::new());
++    }
+     if let Some(data) = request.data()
+         && let Ok(plist_val) = plist::from_bytes::<plist::Value>(data)
+         && let Some(dict) = plist_val.as_dictionary()
+diff --git a/src/raop/mod.rs b/src/raop/mod.rs
+index d843fcf..7b6fce9 100644
+--- a/src/raop/mod.rs
++++ b/src/raop/mod.rs
+@@ -19,6 +19,8 @@ pub(crate) mod ntp;
+ pub(crate) mod pipeline;
+ #[cfg(feature = "ap2-core")]
+ pub(crate) mod realtime_audio;
++#[cfg(feature = "ap2-core")]
++pub(crate) mod relay;
+ pub(crate) mod reorder;
+ pub(crate) mod rtp;
+ mod rtsp;
+diff --git a/src/raop/relay.rs b/src/raop/relay.rs
+new file mode 100644
+index 0000000..ef3fb84
+--- /dev/null
++++ b/src/raop/relay.rs
+@@ -0,0 +1,626 @@
++//! AirPlay 2 remote control for others than the sender: the Home app, a home hub or another phone shows what plays
++//! here, with its artwork and controls.
++//!
++//! A controller opens a remote-control-only connection and sends MediaRemote messages (protobuf, in the `params.data` of
++//! `POST /command`, with its stream's number in `X-Apple-StreamID`). The receiver has nothing to say itself: like an
++//! AirPort Express it opens a session for each of the controller's streams with the device that plays (the source: on its
++//! event channel) and passes the messages both ways as they are. The source supplies title, artwork and state and
++//! carries out the commands.
++//!
++//! The protocol follows Shairport Sync 5.9 (`mrp/mrp_relay.c`, Copyright (c) Mike Brady 2014-2026), used under its
++//! licence:
++//!
++//! Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
++//! documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
++//! rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
++//! permit persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright
++//! notice and this permission notice shall be included in all copies or substantial portions of the Software. THE
++//! SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
++//! WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
++//! COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
++//! OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++
++use super::event_channel::EventSender;
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++use tokio::sync::Notify;
++
++/// The type of a remote control session, as an AirPort Express asks for it.
++const CLIENT_TYPE: &str = "1910A70F-DBC0-4242-AF95-115DB30604E1";
++/// Controllers' streams at once.
++const MAX_STREAMS: usize = 16;
++/// What may wait on an event channel (bytes): a reader that has stopped must not fill the memory.
++const MAX_WAITING: usize = 1024 * 1024;
++/// Messages of each stream logged at info; the others at debug.
++const LOGGED: u32 = 12;
++
++/// What a source says about itself in its SETUP: it gets it back in the greeting.
++#[derive(Clone, Default)]
++pub(crate) struct About {
++    pub(crate) name: String,
++    pub(crate) model: String,
++    pub(crate) build: String,
++    pub(crate) session: Option<String>,
++    pub(crate) group: Option<String>,
++    pub(crate) leader: bool,
++}
++
++struct Source {
++    conn: u64,
++    events: EventSender,
++    about: About,
++    greeted: bool,
++}
++
++struct Link {
++    conn: u64,
++    stream: u32,
++    source_stream: u32,
++    events: EventSender,
++    close: Arc<Notify>,
++    messages: u32,
++}
++
++#[derive(Default)]
++struct State {
++    source: Option<Source>,
++    links: Vec<Link>,
++    last: u32,
++}
++
++impl State {
++    fn number(&mut self) -> u32 {
++        self.last = self.last.wrapping_add(1).max(1);
++        self.last
++    }
++
++    /// The controllers' sessions were with a source that has gone: they connect again when something plays.
++    fn close_links(&mut self) {
++        for l in self.links.drain(..) {
++            l.close.notify_one();
++        }
++    }
++}
++
++#[derive(Default)]
++pub(crate) struct Relay(Mutex<State>);
++
++impl Relay {
++    fn state(&self) -> MutexGuard<'_, State> {
++        self.0.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// Connection `conn` plays and takes relayed controllers (`senderSupportsRelay`).
++    pub(crate) fn set_source(&self, conn: u64, events: EventSender, about: About) {
++        let mut s = self.state();
++        s.close_links();
++        tracing::info!(conn, model = %about.model, "relay: this sender can be controlled by others");
++        s.source = Some(Source {
++            conn,
++            events,
++            about,
++            greeted: false,
++        });
++    }
++
++    /// The source's group while there is one: (its UUID, whether its leader is in it).
++    pub(crate) fn group(&self) -> Option<(Option<String>, bool)> {
++        self.state()
++            .source
++            .as_ref()
++            .map(|s| (s.about.group.clone(), s.about.leader))
++    }
++
++    pub(crate) fn is_source(&self, conn: u64) -> bool {
++        self.state().source.as_ref().is_some_and(|s| s.conn == conn)
++    }
++
++    /// Connection `conn` ended, or no longer plays here. True if it was the source (the records change).
++    pub(crate) fn gone(&self, conn: u64) -> bool {
++        let mut s = self.state();
++        s.links.retain(|l| l.conn != conn);
++        if s.source.as_ref().is_none_or(|x| x.conn != conn) {
++            return false;
++        }
++        s.source = None;
++        s.close_links();
++        tracing::info!(conn, "relay: the sender has gone");
++        true
++    }
++
++    /// Open the receiver's own session with the source, once, some seconds after its RECORD (it refuses one before).
++    pub(crate) fn greet(&self, conn: u64, name: &str, model: &str) {
++        let mut s = self.state();
++        let stream = s.number();
++        let Some(x) = s.source.as_mut().filter(|x| x.conn == conn && !x.greeted) else {
++            return;
++        };
++        x.greeted = true;
++        create(&x.events, stream);
++        for m in [
++            device_info(&x.about, name, model),
++            connection_state(),
++            updates_config(),
++        ] {
++            let mut framed = Vec::with_capacity(m.len() + 4);
++            varint(&mut framed, m.len() as u64);
++            framed.extend_from_slice(&m);
++            post(&x.events, stream, framed);
++        }
++        tracing::info!(stream, "relay: own session with the sender opened");
++    }
++
++    /// A controller's messages on its stream: to the source.
++    pub(crate) fn from_controller(
++        &self,
++        conn: u64,
++        stream: u32,
++        events: &EventSender,
++        close: &Arc<Notify>,
++        data: Vec<u8>,
++    ) {
++        let mut s = self.state();
++        if s.source.is_none() {
++            tracing::debug!(conn, stream, "relay: nothing plays, message dropped");
++            return;
++        }
++        let known = s
++            .links
++            .iter()
++            .position(|l| l.conn == conn && l.stream == stream);
++        let i = match known {
++            Some(i) => i,
++            None if s.links.len() >= MAX_STREAMS => {
++                tracing::warn!(conn, stream, "relay: too many streams");
++                return;
++            }
++            None => {
++                let source_stream = s.number();
++                s.links.push(Link {
++                    conn,
++                    stream,
++                    source_stream,
++                    events: events.clone(),
++                    close: close.clone(),
++                    messages: 0,
++                });
++                tracing::info!(conn, stream, source_stream, "relay: a controller's stream");
++                if let Some(x) = &s.source {
++                    create(&x.events, source_stream);
++                }
++                s.links.len() - 1
++            }
++        };
++        let link = &mut s.links[i];
++        log(link, "controller -> sender", &data);
++        let to = link.source_stream;
++        if let Some(x) = &s.source {
++            // dropped when it does not read: the sender's music goes on
++            post(&x.events, to, data);
++        }
++    }
++
++    /// The source's messages on `source_stream`: to the controller it belongs to (none: the receiver's own session).
++    pub(crate) fn from_source(&self, conn: u64, source_stream: u32, data: Vec<u8>) {
++        let mut s = self.state();
++        if s.source.as_ref().is_none_or(|x| x.conn != conn) {
++            return;
++        }
++        let Some(i) = s
++            .links
++            .iter()
++            .position(|l| l.source_stream == source_stream)
++        else {
++            tracing::debug!(source_stream, bytes = data.len(), "relay: for nobody");
++            return;
++        };
++        let link = &mut s.links[i];
++        log(link, "sender -> controller", &data);
++        if !post(&link.events, link.stream, data) {
++            tracing::warn!(link.conn, "relay: the controller does not read, closing it");
++            let gone = link.conn;
++            link.close.notify_one();
++            s.links.retain(|l| l.conn != gone);
++        }
++    }
++}
++
++/// The messages in `params.data` of a `POST /command`.
++pub(crate) fn data_of(body: &[u8]) -> Option<Vec<u8>> {
++    let mut top = plist::from_bytes::<plist::Value>(body)
++        .ok()?
++        .into_dictionary()?;
++    let mut params = top.remove("params")?.into_dictionary()?;
++    params.remove("data")?.into_data().filter(|d| !d.is_empty())
++}
++
++/// False when too much waits already.
++fn post(events: &EventSender, stream: u32, data: Vec<u8>) -> bool {
++    if events.waiting() + data.len() > MAX_WAITING {
++        return false;
++    }
++    let params = plist::Dictionary::from_iter([("data".to_string(), plist::Value::Data(data))]);
++    let top =
++        plist::Dictionary::from_iter([("params".to_string(), plist::Value::Dictionary(params))]);
++    events.post_command_on(&top, Some(stream)).is_ok()
++}
++
++fn create(events: &EventSender, stream: u32) {
++    let c = plist::Dictionary::from_iter([
++        // spelled so
++        (
++            "type".to_string(),
++            plist::Value::String("remoteConrolSessionCreate".into()),
++        ),
++        (
++            "streamID".to_string(),
++            plist::Value::Integer(u64::from(stream).into()),
++        ),
++        (
++            "clientTypeUUID".to_string(),
++            plist::Value::String(CLIENT_TYPE.into()),
++        ),
++        ("clientUUID".to_string(), plist::Value::String(new_uuid())),
++    ]);
++    let _ = events.post_command_on(&c, None);
++}
++
++fn log(link: &mut Link, way: &str, data: &[u8]) {
++    link.messages = link.messages.saturating_add(1);
++    let (kinds, bytes) = (kinds(data), data.len());
++    if link.messages <= LOGGED {
++        tracing::info!(link.conn, link.stream, ?kinds, bytes, "relay: {way}");
++    } else {
++        tracing::debug!(link.conn, link.stream, ?kinds, bytes, "relay: {way}");
++    }
++}
++
++/// The types (field 1) of the length-prefixed messages in `data`, for the log.
++fn kinds(mut data: &[u8]) -> Vec<u64> {
++    let mut out = Vec::new();
++    while let Some(n) = read_varint(&mut data) {
++        let Some(m) = usize::try_from(n).ok().and_then(|n| data.get(..n)) else {
++            break;
++        };
++        data = &data[m.len()..];
++        let kind = match m.split_first() {
++            Some((8, rest)) => read_varint(&mut &rest[..]).unwrap_or(0),
++            _ => 0,
++        };
++        out.push(kind);
++        if out.len() == 8 {
++            break;
++        }
++    }
++    out
++}
++
++fn read_varint(data: &mut &[u8]) -> Option<u64> {
++    let mut v = 0u64;
++    for shift in (0..64).step_by(7) {
++        let (&b, rest) = data.split_first()?;
++        *data = rest;
++        v |= u64::from(b & 0x7f) << shift;
++        if b & 0x80 == 0 {
++            return Some(v);
++        }
++    }
++    None
++}
++
++fn new_uuid() -> String {
++    uuid::Uuid::new_v4().to_string().to_uppercase()
++}
++
++fn varint(out: &mut Vec<u8>, mut v: u64) {
++    while v >= 0x80 {
++        out.push(v as u8 | 0x80);
++        v >>= 7;
++    }
++    out.push(v as u8);
++}
++
++fn number(out: &mut Vec<u8>, field: u64, v: u64) {
++    varint(out, field << 3);
++    varint(out, v);
++}
++
++fn bytes(out: &mut Vec<u8>, field: u64, v: &[u8]) {
++    varint(out, field << 3 | 2);
++    varint(out, v.len() as u64);
++    out.extend_from_slice(v);
++}
++
++fn text(out: &mut Vec<u8>, field: u64, v: &str) {
++    bytes(out, field, v.as_bytes());
++}
++
++/// DEVICE_INFO as an AirPort Express sends it to a source: the source as it described itself, and the receiver (field
++/// 28). What most of the numbers mean is not known; they are the ones Shairport Sync found in captures.
++fn device_info(a: &About, name: &str, model: &str) -> Vec<u8> {
++    let mac = a.model.starts_with("Mac");
++    let pad = a.model.starts_with("iPad");
++    let group = a.group.as_deref();
++
++    let mut rx = Vec::new();
++    text(&mut rx, 2, name);
++    text(&mut rx, 3, model);
++    number(&mut rx, 21, u64::MAX);
++    if let Some(g) = group {
++        text(&mut rx, 26, g);
++    }
++    text(&mut rx, 39, model);
++    if let Some(g) = group {
++        text(&mut rx, 42, g);
++    }
++
++    let mut d = Vec::new();
++    text(&mut d, 1, &new_uuid());
++    text(&mut d, 2, &a.name);
++    text(
++        &mut d,
++        3,
++        if mac {
++            "Mac"
++        } else if pad {
++            "iPad"
++        } else {
++            "iPhone"
++        },
++    );
++    text(&mut d, 4, &a.build);
++    text(&mut d, 5, "com.apple.mediaremoted");
++    number(&mut d, 7, 1);
++    number(&mut d, 8, 139); // the last message type understood
++    number(&mut d, 9, 1);
++    if !mac {
++        number(&mut d, 10, 1);
++    }
++    text(&mut d, 12, "com.apple.Music");
++    number(&mut d, 13, 1);
++    number(&mut d, 14, 1);
++    number(&mut d, 17, 3);
++    number(
++        &mut d,
++        21,
++        if mac {
++            9
++        } else if pad {
++            3
++        } else {
++            1
++        },
++    );
++    number(&mut d, 22, u64::from(!mac));
++    number(&mut d, 24, 1);
++    if let Some(g) = group {
++        text(&mut d, 26, g);
++    }
++    bytes(&mut d, 28, &rx);
++    number(&mut d, 29, 1);
++    number(&mut d, 30, 0);
++    text(&mut d, 31, "com.apple.podcasts");
++    if let Some(s) = &a.session {
++        text(&mut d, 32, s);
++    }
++    number(&mut d, 37, 0);
++    number(&mut d, 38, 1);
++    if !mac {
++        text(&mut d, 39, &a.model);
++    }
++    number(&mut d, 40, 0);
++    if let Some(g) = group {
++        text(&mut d, 42, g);
++    }
++    text(
++        &mut d,
++        43,
++        if mac {
++            "com.apple.iBooksX"
++        } else {
++            "com.apple.iBooks"
++        },
++    );
++    for (field, v) in [
++        (45, 1),
++        (46, 1),
++        (47, 2),
++        (49, 1),
++        (51, 0),
++        (55, 1),
++        (58, 1),
++    ] {
++        number(&mut d, field, v);
++    }
++
++    let mut m = Vec::new();
++    number(&mut m, 1, 15);
++    text(&mut m, 2, &new_uuid());
++    bytes(&mut m, 20, &d);
++    text(&mut m, 85, &new_uuid());
++    m
++}
++
++/// SET_CONNECTION_STATE: connected.
++fn connection_state() -> Vec<u8> {
++    let mut m = Vec::new();
++    number(&mut m, 1, 38);
++    bytes(&mut m, 42, &[8, 2]);
++    text(&mut m, 85, &new_uuid());
++    m
++}
++
++/// CLIENT_UPDATES_CONFIG with an AirPort Express' six flags.
++fn updates_config() -> Vec<u8> {
++    let mut flags = Vec::new();
++    for i in 1..=6 {
++        number(&mut flags, i, i % 2);
++    }
++    let mut m = Vec::new();
++    number(&mut m, 1, 16);
++    text(&mut m, 2, &new_uuid());
++    bytes(&mut m, 21, &flags);
++    text(&mut m, 85, &new_uuid());
++    m
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
++
++    fn channel() -> (EventSender, UnboundedReceiver<Vec<u8>>) {
++        let (tx, rx) = unbounded_channel();
++        (EventSender::from_tx(tx), rx)
++    }
++
++    /// The next request on an event channel: its stream and its body.
++    fn next(rx: &mut UnboundedReceiver<Vec<u8>>) -> Option<(Option<u32>, plist::Dictionary)> {
++        let m = rx.try_recv().ok()?;
++        let end = m.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
++        let head = std::str::from_utf8(&m[..end]).unwrap();
++        let length: usize = head
++            .lines()
++            .find_map(|l| l.strip_prefix("Content-Length: "))
++            .unwrap()
++            .parse()
++            .unwrap();
++        assert_eq!(length, m.len() - end);
++        let stream = head
++            .lines()
++            .find_map(|l| l.strip_prefix("X-Apple-StreamID: "))
++            .map(|v| v.parse().unwrap());
++        let body = plist::from_bytes::<plist::Value>(&m[end..]).unwrap();
++        Some((stream, body.into_dictionary().unwrap()))
++    }
++
++    fn data(d: &plist::Dictionary) -> Vec<u8> {
++        let mut body = Vec::new();
++        plist::to_writer_binary(&mut body, d).unwrap();
++        data_of(&body).unwrap()
++    }
++
++    fn closed(n: &Notify) -> bool {
++        let f = n.notified();
++        tokio::pin!(f);
++        f.as_mut().enable()
++    }
++
++    #[test]
++    fn messages_go_both_ways_on_the_right_streams() {
++        let r = Relay::default();
++        let (phone, mut to_phone) = channel();
++        let (hub, mut to_hub) = channel();
++        let close = Arc::new(Notify::new());
++        // nothing plays: nothing happens
++        r.from_controller(2, 1, &hub, &close, vec![2, 8, 15]);
++        assert!(r.group().is_none());
++
++        r.set_source(1, phone, About::default());
++        assert!(r.is_source(1) && !r.is_source(2));
++        r.from_controller(2, 1, &hub, &close, vec![2, 8, 15]);
++        r.from_controller(2, 7, &hub, &close, vec![2, 8, 32]);
++        r.from_controller(2, 1, &hub, &close, vec![2, 8, 1]);
++        let mut numbers = Vec::new();
++        for sent in [vec![2, 8, 15], vec![2, 8, 32]] {
++            let (stream, c) = next(&mut to_phone).unwrap();
++            assert_eq!(stream, None);
++            assert_eq!(
++                c.get("type").unwrap().as_string(),
++                Some("remoteConrolSessionCreate")
++            );
++            let n = c.get("streamID").unwrap().as_unsigned_integer().unwrap() as u32;
++            let (stream, d) = next(&mut to_phone).unwrap();
++            assert_eq!((stream, data(&d)), (Some(n), sent));
++            numbers.push(n);
++        }
++        let (stream, d) = next(&mut to_phone).unwrap();
++        assert_eq!((stream, data(&d)), (Some(numbers[0]), vec![2, 8, 1]));
++        assert_ne!(numbers[0], numbers[1]);
++
++        r.from_source(1, numbers[1], vec![2, 8, 4]);
++        r.from_source(1, 99, vec![2, 8, 4]); // nobody's
++        r.from_source(2, numbers[1], vec![2, 8, 4]); // not from the source
++        let (stream, d) = next(&mut to_hub).unwrap();
++        assert_eq!((stream, data(&d)), (Some(7), vec![2, 8, 4]));
++        assert!(next(&mut to_hub).is_none());
++
++        assert!(!closed(&close));
++        assert!(r.gone(1));
++        assert!(closed(&close), "the controllers go with the source");
++        assert!(r.group().is_none() && !r.gone(1));
++    }
++
++    #[test]
++    fn a_controller_that_leaves_or_stops_reading() {
++        let r = Relay::default();
++        let (phone, mut to_phone) = channel();
++        r.set_source(1, phone, About::default());
++        let (hub, _to_hub) = channel();
++        let close = Arc::new(Notify::new());
++        r.from_controller(2, 1, &hub, &close, vec![2, 8, 15]);
++        let n = next(&mut to_phone).unwrap().1;
++        let n = n.get("streamID").unwrap().as_unsigned_integer().unwrap() as u32;
++        r.from_source(1, n, vec![0; MAX_WAITING - 5000]);
++        assert!(!closed(&close));
++        r.from_source(1, n, vec![0; 10_000]);
++        assert!(closed(&close));
++        assert!(r.state().links.is_empty());
++
++        r.from_controller(3, 1, &hub, &close, vec![2, 8, 15]);
++        assert!(!r.gone(3));
++        assert!(r.is_source(1) && r.state().links.is_empty());
++    }
++
++    #[test]
++    fn a_new_source_closes_the_controllers_of_the_old_one() {
++        let r = Relay::default();
++        let (a, _ra) = channel();
++        let (b, _rb) = channel();
++        let (hub, _rh) = channel();
++        let close = Arc::new(Notify::new());
++        r.set_source(1, a, About::default());
++        r.from_controller(3, 1, &hub, &close, vec![2, 8, 15]);
++        r.set_source(2, b, About::default());
++        assert!(closed(&close));
++        assert!(!r.gone(1), "the old one's end changes nothing");
++        assert!(r.is_source(2));
++    }
++
++    #[test]
++    fn the_greeting_is_sent_once() {
++        let r = Relay::default();
++        let (phone, mut to_phone) = channel();
++        let about = About {
++            name: "Phone".into(),
++            model: "iPhone18,1".into(),
++            build: "24A1".into(),
++            group: Some("G".into()),
++            ..About::default()
++        };
++        r.set_source(1, phone, about);
++        r.greet(2, "Speaker", "AD7000W");
++        assert!(next(&mut to_phone).is_none());
++        r.greet(1, "Speaker", "AD7000W");
++        r.greet(1, "Speaker", "AD7000W");
++        assert!(next(&mut to_phone).unwrap().0.is_none());
++        let mut all = Vec::new();
++        while let Some((stream, d)) = next(&mut to_phone) {
++            assert!(stream.is_some());
++            all.extend(kinds(&data(&d)));
++        }
++        assert_eq!(all, [15, 38, 16]);
++    }
++
++    #[test]
++    fn numbers_and_broken_messages() {
++        let mut v = Vec::new();
++        varint(&mut v, 300);
++        assert_eq!(v, [0xac, 2]);
++        assert_eq!(read_varint(&mut &v[..]), Some(300));
++        assert_eq!(read_varint(&mut &[0xff; 12][..]), None);
++        assert_eq!(kinds(&[2, 8, 15, 3, 8, 0xac, 2]), [15, 300]);
++        assert_eq!(kinds(&[200, 8]), [0u64; 0]);
++        assert_eq!(kinds(&[0xff; 11]), [0u64; 0]);
++        assert!(data_of(b"no plist").is_none());
++    }
++}
+diff --git a/src/raop/server.rs b/src/raop/server.rs
+index 5b7cb87..e833b2f 100644
+--- a/src/raop/server.rs
++++ b/src/raop/server.rs
+@@ -518,6 +518,8 @@ impl RaopServerBuilder {
+             #[cfg(feature = "video")]
+             video_eiv: Arc::new(std::sync::RwLock::new(None)),
+             #[cfg(feature = "ap2-core")]
++            relay: Default::default(),
++            #[cfg(feature = "ap2-core")]
+             pairing_id,
+             #[cfg(feature = "ap2-core")]
+             airplay_name,
+@@ -678,7 +680,7 @@ impl Advert {
+         if self.mode == AirPlayMode::AirPlay2 {
+             let (_, vk) = crate::crypto::pairing_homekit::identity_keypair(&shared.identity_seed);
+             let pk_hex: String = vk.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+-            return AirPlayServiceInfo::new_airplay2(
++            let info = AirPlayServiceInfo::new_airplay2(
+                 &self.name,
+                 port,
+                 &self.hwaddr,
+@@ -690,6 +692,10 @@ impl Advert {
+                 shared.home_configuration().access.level(),
+                 &shared.identity,
+             );
++            return match shared.relay.group() {
++                Some((group, leader)) => info.relaying(group.as_deref(), leader),
++                None => info,
++            };
+         }
+         AirPlayServiceInfo::new_with_ap1_advertisement(
+             &self.name,
+diff --git a/tests/integration.rs b/tests/integration.rs
+index af045fa..06748da 100644
+--- a/tests/integration.rs
++++ b/tests/integration.rs
+@@ -1793,8 +1793,12 @@ mod ap2_tests {
+                 .and_then(|v| v.as_string())
+                 .map(str::to_string)
+         };
+-        // the Home app finds its accessory by psi [HW 2026-11-26]: the pi
+-        assert_eq!(get("psi"), get("pi"), "GET /info's psi");
++        // the Home app finds its accessory by psi [HW 2026-11-26]: the pi, in capitals
++        assert_eq!(
++            get("psi"),
++            get("pi").map(|pi| pi.to_uppercase()),
++            "GET /info's psi"
++        );
+         get("pi").unwrap()
+     }
+ 
+@@ -2388,6 +2392,313 @@ mod ap2_tests {
+         server.stop().await;
+     }
+ 
++    /// One end of a sender's or a controller's connection: RTSP and its event channel.
++    struct Peer {
++        stream: TcpStream,
++        control: crate::support::EncryptedChannel,
++        event_stream: TcpStream,
++        events: crate::support::EncryptedChannel,
++        raw: Vec<u8>,
++        waiting: Vec<u8>,
++        /// Whether it answers requests on the event channel
++        answers: bool,
++    }
++
++    impl Peer {
++        async fn new(port: u16, setup: plist::Dictionary) -> Self {
++            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
++            let secret = perform_transient_pairing(&mut stream).await;
++            let mut control = control_channel(&secret);
++            let answer = Self::ask(
++                &mut stream,
++                &mut control,
++                "SETUP rtsp://127.0.0.1/1",
++                None,
++                setup,
++            )
++            .await;
++            let event_port = answer
++                .get("eventPort")
++                .unwrap()
++                .as_unsigned_integer()
++                .unwrap() as u16;
++            let event_stream = TcpStream::connect(("127.0.0.1", event_port)).await.unwrap();
++            let events = crate::support::EncryptedChannel::new(
++                &secret,
++                "Events-Salt",
++                "Events-Read-Encryption-Key",
++                "Events-Salt",
++                "Events-Write-Encryption-Key",
++            )
++            .unwrap();
++            Peer {
++                stream,
++                control,
++                event_stream,
++                events,
++                raw: Vec::new(),
++                waiting: Vec::new(),
++                answers: true,
++            }
++        }
++
++        /// A request with a plist; the answer's plist (empty without one).
++        async fn ask(
++            stream: &mut TcpStream,
++            control: &mut crate::support::EncryptedChannel,
++            what: &str,
++            stream_id: Option<u32>,
++            dict: plist::Dictionary,
++        ) -> plist::Dictionary {
++            let mut body = Vec::new();
++            plist::to_writer_binary(&mut body, &dict).unwrap();
++            let id = stream_id.map_or(String::new(), |n| format!("X-Apple-StreamID: {n}\r\n"));
++            let mut req = format!(
++                "{what} RTSP/1.0\r\nCSeq: 3\r\n{id}Content-Length: {}\r\n\r\n",
++                body.len()
++            )
++            .into_bytes();
++            req.extend_from_slice(&body);
++            stream
++                .write_all(&control.encrypt_ctx.encrypt(&req).unwrap())
++                .await
++                .unwrap();
++            let (mut raw, mut plain, mut end) = (Vec::new(), Vec::new(), None);
++            while end.is_none() {
++                let mut buf = vec![0u8; 8192];
++                let n = stream.read(&mut buf).await.unwrap();
++                assert_ne!(n, 0, "{what}: closed");
++                raw.extend_from_slice(&buf[..n]);
++                let (more, used) = control.decrypt_ctx.decrypt(&raw).unwrap();
++                raw.drain(..used);
++                plain.extend(more);
++                end = plain
++                    .windows(4)
++                    .position(|w| w == b"\r\n\r\n")
++                    .map(|e| e + 4);
++            }
++            let end = end.unwrap();
++            assert!(plain.starts_with(b"RTSP/1.0 200"), "{what}");
++            plist::from_bytes::<plist::Value>(&plain[end..])
++                .ok()
++                .and_then(plist::Value::into_dictionary)
++                .unwrap_or_default()
++        }
++
++        async fn send(&mut self, stream_id: u32, data: Vec<u8>) {
++            let params =
++                plist::Dictionary::from_iter([("data".to_string(), plist::Value::Data(data))]);
++            let top = plist::Dictionary::from_iter([(
++                "params".to_string(),
++                plist::Value::Dictionary(params),
++            )]);
++            Self::ask(
++                &mut self.stream,
++                &mut self.control,
++                "POST /command",
++                Some(stream_id),
++                top,
++            )
++            .await;
++        }
++
++        /// The next request on the event channel: its stream and its plist.
++        async fn event(&mut self) -> (Option<u32>, plist::Dictionary) {
++            loop {
++                if let Some(end) = self
++                    .waiting
++                    .windows(4)
++                    .position(|w| w == b"\r\n\r\n")
++                    .map(|e| e + 4)
++                {
++                    let head = String::from_utf8(self.waiting[..end].to_vec()).unwrap();
++                    let field = |k: &str| {
++                        head.lines()
++                            .find_map(|l| l.strip_prefix(k))
++                            .map(|v| v.parse::<usize>().unwrap())
++                    };
++                    let length = field("Content-Length: ").unwrap();
++                    if self.waiting.len() >= end + length {
++                        let body =
++                            plist::from_bytes::<plist::Value>(&self.waiting[end..end + length])
++                                .unwrap();
++                        self.waiting.drain(..end + length);
++                        if self.answers {
++                            let ok = b"RTSP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
++                            self.event_stream
++                                .write_all(&self.events.encrypt_ctx.encrypt(ok).unwrap())
++                                .await
++                                .unwrap();
++                        }
++                        return (
++                            field("X-Apple-StreamID: ").map(|n| n as u32),
++                            body.into_dictionary().unwrap(),
++                        );
++                    }
++                }
++                let mut buf = vec![0u8; 65536];
++                let n = tokio::time::timeout(
++                    std::time::Duration::from_secs(8),
++                    self.event_stream.read(&mut buf),
++                )
++                .await
++                .expect("an event")
++                .unwrap();
++                assert_ne!(n, 0, "the event channel closed");
++                self.raw.extend_from_slice(&buf[..n]);
++                let (plain, used) = self.events.decrypt_ctx.decrypt(&self.raw).unwrap();
++                self.raw.drain(..used);
++                self.waiting.extend_from_slice(&plain);
++            }
++        }
++
++        /// The next event that is not the receiver's `updateInfo`.
++        async fn message(&mut self) -> (Option<u32>, plist::Dictionary) {
++            loop {
++                let (id, d) = self.event().await;
++                if d.get("type").and_then(|v| v.as_string()) != Some("updateInfo") {
++                    return (id, d);
++                }
++            }
++        }
++    }
++
++    fn relayed(d: &plist::Dictionary) -> &[u8] {
++        let params = d.get("params").unwrap().as_dictionary().unwrap();
++        params.get("data").unwrap().as_data().unwrap()
++    }
++
++    /// Another device sees and controls what a sender plays: its messages reach the sender and the answers (artwork
++    /// too) come back, the records say so meanwhile, and it is closed when the sender leaves.
++    #[tokio::test]
++    #[serial]
++    async fn a_controllers_messages_are_relayed_to_the_sender() {
++        let (mut server, port, _) = start_server().await;
++        let flags = |s: &shairplay::RaopServer| {
++            let i = s.service_info();
++            (
++                airplay_txt(&i, "flags").unwrap().to_string(),
++                airplay_txt(&i, "gid").unwrap().to_string(),
++            )
++        };
++        let idle = flags(&server);
++        assert_eq!(idle.0, "0x4");
++        let mut phone = Peer::new(
++            port,
++            plist::Dictionary::from_iter([
++                (
++                    "timingProtocol".to_string(),
++                    plist::Value::String("PTP".into()),
++                ),
++                (
++                    "senderSupportsRelay".to_string(),
++                    plist::Value::Boolean(true),
++                ),
++                (
++                    "groupUUID".to_string(),
++                    plist::Value::String("THE-GROUP".into()),
++                ),
++                (
++                    "model".to_string(),
++                    plist::Value::String("iPhone18,1".into()),
++                ),
++            ]),
++        )
++        .await;
++        assert_eq!(
++            flags(&server),
++            ("0x804".to_string(), "THE-GROUP".to_string())
++        );
++        let mut hub = Peer::new(
++            port,
++            plist::Dictionary::from_iter([(
++                "isRemoteControlOnly".to_string(),
++                plist::Value::Boolean(true),
++            )]),
++        )
++        .await;
++        for n in 1..=2u64 {
++            let stream = plist::Dictionary::from_iter([(
++                "type".to_string(),
++                plist::Value::Integer(130.into()),
++            )]);
++            let answer = Peer::ask(
++                &mut hub.stream,
++                &mut hub.control,
++                "SETUP rtsp://127.0.0.1/1",
++                None,
++                plist::Dictionary::from_iter([(
++                    "streams".to_string(),
++                    plist::Value::Array(vec![plist::Value::Dictionary(stream)]),
++                )]),
++            )
++            .await;
++            let streams = answer.get("streams").unwrap().as_array().unwrap();
++            let id = streams[0].as_dictionary().unwrap().get("streamID").unwrap();
++            assert_eq!(id.as_unsigned_integer(), Some(n));
++        }
++        hub.send(2, vec![2, 8, 15]).await;
++        let (id, create) = phone.message().await;
++        assert_eq!(id, None);
++        assert_eq!(
++            create.get("type").unwrap().as_string(),
++            Some("remoteConrolSessionCreate")
++        );
++        let stream = create
++            .get("streamID")
++            .unwrap()
++            .as_unsigned_integer()
++            .unwrap() as u32;
++        let (id, d) = phone.message().await;
++        assert_eq!((id, relayed(&d)), (Some(stream), &[2u8, 8, 15][..]));
++
++        // the next request waits for the answer to the last one, but not for ever
++        phone.answers = false;
++        hub.send(2, vec![2, 8, 1]).await;
++        hub.send(2, vec![2, 8, 32]).await;
++        assert_eq!(relayed(&phone.message().await.1), &[2u8, 8, 1][..]);
++        let t = std::time::Instant::now();
++        assert_eq!(relayed(&phone.message().await.1), &[2u8, 8, 32][..]);
++        assert!(t.elapsed() > std::time::Duration::from_millis(1000));
++        phone.answers = true;
++        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
++
++        let artwork: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
++        phone.send(stream, vec![2, 8, 4]).await;
++        phone.send(stream, artwork.clone()).await;
++        let (id, d) = hub.message().await;
++        assert_eq!((id, relayed(&d)), (Some(2), &[2u8, 8, 4][..]));
++        let (id, d) = hub.message().await;
++        assert_eq!(id, Some(2));
++        assert!(relayed(&d) == artwork);
++
++        // RECORD: the receiver's own session follows, after some seconds
++        Peer::ask(
++            &mut phone.stream,
++            &mut phone.control,
++            "RECORD rtsp://127.0.0.1/1",
++            None,
++            plist::Dictionary::new(),
++        )
++        .await;
++        let (_, d) = phone.message().await;
++        assert!(d.contains_key("clientUUID"));
++        let (id, _) = phone.message().await;
++        assert!(id.is_some_and(|n| n != stream));
++
++        drop(phone);
++        let mut buf = [0u8; 64];
++        let end =
++            tokio::time::timeout(std::time::Duration::from_secs(5), hub.stream.read(&mut buf))
++                .await;
++        assert!(
++            matches!(end, Ok(Ok(0) | Err(_))),
++            "the controller is closed: {end:?}"
++        );
++        assert_eq!(flags(&server), idle);
++        server.stop().await;
++    }
++
+     #[tokio::test]
+     #[serial]
+     async fn ap2_remote_control_only_setup() {

@@ -1,0 +1,19 @@
+# Vendor firmware and anything unpacked from or built with it: not ours to redistribute
+firmware/*
+!firmware/README.md
+*.bcd
+*.bin
+__pycache__/
+target/
+*.out
+
+# made by install.py for one speaker, with its passwords
+my-speaker/
+
+# passwords
+.env
+
+.venv/
+
+# what earlier stages left behind, kept on the author's computer only
+archive/

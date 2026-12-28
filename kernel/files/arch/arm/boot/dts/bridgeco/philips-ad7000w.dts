@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/dts-v1/;
+#include "dm870.dtsi"
+
+/ {
+	model = "Philips Fidelio AD7000W";
+	compatible = "philips,ad7000w", "bridgeco,dm870";
+
+	chosen {
+		stdout-path = &uart1;
+		bootargs = "earlycon console=hvc0                                                                                                                                                                                                   ";
+	};
+
+	memory@60000000 {
+		device_type = "memory";
+		reg = <0x60000000 0x1000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* the kernel's messages: they survive a restart, and the installed system leaves this memory alone */
+		ramoops@60fc0000 {
+			compatible = "ramoops";
+			reg = <0x60fc0000 0x20000>;
+			console-size = <0x10000>;
+			record-size = <0x4000>;
+			unbuffered;
+			no-map;
+		};
+
+		/* only for tests: the root file system in memory. linux/modern.py fills in place and size, here and below */
+		rootfs@0 {
+			reg = <0x11111111 0x22222222>;
+			no-map;
+		};
+
+		/* for earlycon=memlog,0x60fe0000 */
+		memlog@60fe0000 {
+			reg = <0x60fe0000 0x1000>;
+			no-map;
+		};
+	};
+};
+
+/ {
+	rom@0 {
+		compatible = "mtd-rom";
+		reg = <0x11111111 0x22222222>;
+		bank-width = <2>;
+		linux,mtd-name = "root";
+	};
+};
+
+&uart1 {
+	status = "okay";
+};
+
+&wifi {
+	status = "okay";
+};
+
+&sound {
+	status = "okay";
+};

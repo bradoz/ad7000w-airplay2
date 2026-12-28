@@ -1,0 +1,12 @@
+#!/bin/sh
+# conf get NAME [DEFAULT] | set NAME VALUE | del NAME | load | save: the settings that survive updates. Lines NAME=value in
+# /tmp/settings; load and save copy them from and to the flash. A name can have several lines (NET, PAIRED).
+F=${CONF:-/tmp/settings}
+umask 077
+case "$1" in
+get)	v=$(sed -n "s/^$2=//p" $F 2>/dev/null); printf '%s\n' "${v:-$3}";;
+set)	{ grep -v "^$2=" $F 2>/dev/null; printf '%s=%s\n' "$2" "$3"; } > $F.new; mv $F.new $F;;
+del)	grep -v "^$2=" $F > $F.new 2>/dev/null; mv $F.new $F;;
+load)	settings load > $F || : > $F;;
+save)	settings save $F;;
+esac

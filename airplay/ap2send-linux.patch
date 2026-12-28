@@ -1,0 +1,24 @@
+diff --git a/tools/zeppelin/lab/ap2send/src/ptp.rs b/tools/zeppelin/lab/ap2send/src/ptp.rs
+index 85be660..efc06bb 100644
+--- a/tools/zeppelin/lab/ap2send/src/ptp.rs
++++ b/tools/zeppelin/lab/ap2send/src/ptp.rs
+@@ -1,4 +1,4 @@
+-//! A PTP master for the receiver under test: the Mac's CLOCK_UPTIME_RAW (mach_absolute_time, also CoreAudio's host
++//! A PTP master for the receiver under test: the Mac's CLOCK_MONOTONIC_RAW (mach_absolute_time, also CoreAudio's host
+ //! time, so microphone timestamps compare directly) served as IEEE 1588 two-step Sync /
+ //! Follow_Up at 8 Hz (Apple's aPTP rate) and Announce at 1 Hz, unicast to the receiver's 319 / 320. The same clock
+ //! stamps the stream's SETRATEANCHORTIME (`now_ns`), so the receiver can be checked against a clock we own.
+@@ -8,11 +8,11 @@ use std::time::Duration;
+ 
+ pub const CLOCK_ID: u64 = 0x0211_22ff_fe33_4455;
+ 
+-/// The master's time: CLOCK_UPTIME_RAW, ns.
++/// The master's time: CLOCK_MONOTONIC_RAW, ns.
+ pub fn now_ns() -> u64 {
+     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+     // SAFETY: clock_gettime writes the timespec it is given
+-    unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut t) };
++    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut t) };
+     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+ }
+ 

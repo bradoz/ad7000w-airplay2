@@ -1,0 +1,3 @@
+#!/bin/sh
+# To Philips' updater, at once.
+exec keeper updater

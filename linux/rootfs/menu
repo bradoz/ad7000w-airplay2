@@ -1,0 +1,138 @@
+#!/bin/sh
+# The menu for ssh logins. Ends with 0 to log out, 3 for a shell.
+T=/tmp/settings.try
+trap '' INT TSTP
+ask() { printf '%s' "$1"; IFS= read -r REPLY || exit 0; }
+yes() { ask "$1 (y/n) "; case "$REPLY" in y|Y|yes) return 0;; esac; return 1; }
+# number TEXT LEAST MOST: into N, without zeros in front, which would make it octal
+number() { case "$1" in ''|*[!0-9]*) return 1;; esac; N=${1#0}; N=${N#0}; N=${N:-0}; [ ${#1} -le 3 ] && [ $N -ge $2 ] && [ $N -le $3 ]; }
+ipv4() { echo "$1" | grep -qE '^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])$'; }
+name() { printf "$(echo $1 | sed 's/../\\x&/g')" | tr -d '\000-\037\177'; }	# of a network, from hex
+pause() { ask "Enter to go on "; }
+done_() { conf save && echo "Saved." || echo "NOT SAVED: the flash could not be written."; }
+again() { killall airplay 2>/dev/null; echo "The receiver starts again; music stops for a few seconds."; }
+loud() { echo $(((240 - $(conf get LOUDEST 0)) * 10 / 24)); }
+network() {	# the settings in $T, tried in the background because this login ends with the old network
+	[ -e /tmp/net.busy ] && { echo "Another network change is still being tried; wait a minute."; return; }
+	echo; echo "The speaker now tries this. Your login may stop answering; log in again after a minute."
+	echo "If the network does not work, everything goes back to how it is now."
+	setsid trynet $1 > /dev/null 2>&1 < /dev/null &
+	sleep 1; exit 0
+}
+networks() {
+	while :; do
+		echo; echo "Wi-Fi networks, in the order they are tried:"
+		n=0; conf get NET | grep . | while read -r l; do n=$((n+1)); echo "  $n  $(name ${l%% *})"; done
+		c=$(conf get NET | grep -c .)
+		echo "  -  $(name $(sed -n 's/^ *ssid=//p' /etc/wpa.conf | head -n 1))  (built in, always last)"
+		[ -e /tmp/netid ] && [ "$(cat /tmp/netid)" -ge $c ] && echo "Connected to the built-in one." || echo "Connected to number $(($(cat /tmp/netid)+1))."
+		ask "a = add, r = remove, Enter = back: "
+		case "$REPLY" in
+		a)	[ $c -ge 4 ] && { echo "Four is the most; remove one first."; continue; }
+			ask "Name of the network (2.4 GHz, WPA2): "; s=$REPLY
+			[ -n "$s" ] && [ "$(printf %s "$s" | wc -c)" -le 32 ] || { echo "1 to 32 characters."; continue; }
+			printf 'Password (not shown): '; IFS= read -rs p || exit 0; echo
+			[ ${#p} -ge 8 ] && [ ${#p} -le 63 ] || { echo "8 to 63 characters."; continue; }
+			h=$(printf %s "$s" | hexdump -ve '1/1 "%02x"')
+			{ printf 'NET=%s %s\n' $h "$p"; grep -v "^NET=$h " /tmp/settings; } > $T; chmod 600 $T
+			network 0;;
+		r)	ask "Number to remove: "; number "$REPLY" 1 $c || continue
+			awk -v k=$N '/^NET=/ && ++n == k {next} {print}' /tmp/settings > $T; chmod 600 $T
+			network;;
+		*)	return;;
+		esac
+	done
+}
+address() {
+	echo; echo "Address now: $(cat /tmp/ip), router $(cat /tmp/gw)"
+	ask "a = automatic (DHCP), f = fixed, s = as built in, Enter = back: "
+	case "$REPLY" in
+	a)	v=dhcp; echo "The router chooses the address. Its list shows it, under the name AD7000W.";;
+	f)	ask "Address: "; i=$REPLY; ask "Mask [255.255.255.0]: "; m=${REPLY:-255.255.255.0}; ask "Router: "; g=$REPLY
+		ipv4 "$i" && ipv4 "$m" && ipv4 "$g" || { echo "That is not an address."; return; }
+		v="$i $m $g";;
+	s)	v=;;
+	*)	return;;
+	esac
+	cp /tmp/settings $T; [ -n "$v" ] && CONF=$T conf set ADDRESS "$v" || CONF=$T conf del ADDRESS
+	network
+}
+pin() {
+	echo; c=$(conf get PAIRED | grep -c .)
+	[ -n "$(conf get PIN)" ] && echo "A PIN is set; $c devices know it." || echo "No PIN: everybody in the network can play."
+	ask "New PIN (4 digits), n = none, f = forget all devices, Enter = back: "
+	case "$REPLY" in
+	[0-9][0-9][0-9][0-9]) conf set PIN "$REPLY"; conf del PAIRED; conf del HOME; rm -f /tmp/run/pairings; echo "Each device asks for it once.";;
+	n) conf del PIN; conf del PAIRED; rm -f /tmp/run/pairings;;
+	f) conf del PAIRED; rm -f /tmp/run/pairings;;
+	'') return;;
+	*) echo "Four digits, please."; return;;
+	esac
+	done_; again
+}
+at_home() { [ -z "$(conf get PIN)" ] && [ -n "$(cat /tmp/run/pairings 2>/dev/null)" ]; }
+home() {
+	echo
+	[ -n "$(conf get PIN)" ] && { echo "Not together with a PIN: switch the PIN off first (6)."; return; }
+	if at_home; then
+		echo "The speaker is in a home. Who may play is set in the Home app (home settings, speakers and TV)."
+		yes "Forget the home? Remove the speaker in the Home app as well." || return
+		: > /tmp/run/pairings; : > /tmp/run/home; conf del PAIRED; conf del HOME; done_; again
+	else
+		echo "In the Home app: + , Add Accessory, More options, then this speaker."
+		yes "Allow it for the next five minutes?" || return
+		echo $(($(cut -d. -f1 /proc/uptime)+300)) > /tmp/home.allow; chmod 644 /tmp/home.allow
+		echo "Allowed for five minutes."
+	fi
+}
+status() {
+	echo; echo "Image $(cat /etc/version), Linux $(uname -r), running for $(cut -d. -f1 /proc/uptime) s"
+	awk '/MemAvailable/ {print "Memory available: " int($2 / 1024 * 10) / 10 " MB"}' /proc/meminfo
+	echo "Address $(cat /tmp/ip), hardware address $(cat /sys/class/net/wlan0/address)"
+	[ -n "$(pidof airplay)" ] && echo "Receiver: running" || echo "Receiver: NOT RUNNING"
+	echo; echo "Wi-Fi:"; tail -n 6 /tmp/wifi.log
+	echo; echo "Receiver:"; tail -n 12 /tmp/airplay.log | cut -c12-130
+	pause
+}
+while :; do
+	printf '\n%s\n' "== $(conf get NAME Fidelio) =="
+	[ -e /tmp/net.busy ] && echo "(a network change is being tried)"
+	[ -e /tmp/net.result ] && { cat /tmp/net.result; rm -f /tmp/net.result; }
+	cat <<E
+ 1  Name
+ 2  Wi-Fi networks
+ 3  Address
+ 4  Volume at the start: $(v=$(conf get VOLUME); [ -n "$v" ] && echo "$v %" || echo "as it was last")
+ 5  Highest volume: $(loud) % of what the speaker can do
+ 6  PIN for playing: $([ -n "$(conf get PIN)" ] && echo on || echo off)
+ h  Apple Home: $(at_home && echo "added" || echo "not added")
+ 7  Status and log
+ 8  Restart
+ 9  Philips' updater
+ s  Shell
+ q  Log out
+E
+	ask "> "
+	case "$REPLY" in
+	1)	ask "New name (Enter = keep): "; r=$(printf %s "$REPLY" | tr -d '\000-\037\177')
+		[ -n "$r" ] || continue
+		[ "$(printf %s "$r" | wc -c)" -le 40 ] || { echo "Too long."; continue; }
+		conf set NAME "$r"; done_; again;;
+	2)	networks;;
+	3)	address;;
+	4)	ask "Volume at the start, 0 to 60 %, or l = as it was last: "
+		[ "$REPLY" = l ] && { conf del VOLUME; done_; continue; }
+		number "$REPLY" 0 60 || { echo "Not changed."; continue; }
+		conf set VOLUME $N; done_; again;;
+	5)	ask "Highest volume, 10 to 100 %: "; number "$REPLY" 10 100 || { echo "Not changed."; continue; }
+		conf set LOUDEST $((240 - N * 24 / 10)); done_; again;;
+	6)	pin;;
+	h|H)	home;;
+	7)	status;;
+	8)	yes "Restart the speaker?" && { remember now; touch /tmp/leaving; keeper restart; };;
+	9)	echo "For emergencies. The speaker moves to the updater's own network and plays nothing until it is unplugged or updated."
+		yes "Start Philips' updater?" && { touch /tmp/leaving; updater; };;
+	s|S)	exit 3;;
+	q|Q)	exit 0;;
+	esac
+done

@@ -1,0 +1,5 @@
+[toolchain]
+channel = "nightly-2026-10-20"
+components = ["rust-src"]
+targets = ["armv5te-unknown-linux-musleabi"]
+profile = "minimal"

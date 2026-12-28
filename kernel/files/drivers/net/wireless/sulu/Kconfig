@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0
+config SULU_WLAN
+	bool "BridgeCo DM870 Wi-Fi"
+	depends on ARCH_SULU && MAC80211=y
+	select CRC32
+	select FW_LOADER
+	help
+	  The 802.11b/g radio of the DM860/DM870. Needs the vendor's firmware, sulu-wlan.fw.

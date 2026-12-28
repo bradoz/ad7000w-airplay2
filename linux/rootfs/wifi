@@ -1,0 +1,51 @@
+#!/bin/sh
+# wifi join | rejoin | reload: start Wi-Fi, connect again, or restart the radio's firmware as well. Succeeds when the router
+# answers. The saved networks come first, the one built into the image last. Leaves the network's number in /tmp/netid.
+. /etc/net.conf
+say() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> /tmp/wifi.log; echo "wifi: $*" > /dev/kmsg; }
+# one entry that wpa_supplicant cannot read would stop the others too
+saved() { conf get NET | tr -d '\r' | grep -E '^([0-9a-f]{2}){1,32} .{8,64}$'; }
+networks() {
+	n=30
+	echo ap_scan=1
+	saved | while read -r l; do
+		p=${l#* }; n=$((n-1))
+		[ ${#p} = 64 ] || p="\"$p\""
+		printf 'network={\n ssid=%s\n psk=%s\n proto=RSN\n key_mgmt=WPA-PSK\n pairwise=CCMP\n group=CCMP\n scan_ssid=1\n priority=%s\n}\n' "${l%% *}" "$p" $n
+	done
+	grep -v ap_scan /etc/wpa.conf
+}
+use() {	# ADDRESS MASK ROUTER
+	ifconfig wlan0 $1 netmask $2 up
+	while route del default 2>/dev/null; do :; done
+	route add default gw $3; echo $3 > /tmp/gw; echo $1 > /tmp/ip
+}
+reach() { n=0; until ping -c 1 -W 2 "$(cat /tmp/gw)" > /dev/null 2>&1; do n=$((n+1)); [ $n -gt 7 ] && return 1; sleep 1; done; }
+address() {	# as set; if not set, the built-in one with the built-in network, and an automatic one with others or without one
+	own=$(saved | grep -c .); a=$(conf get ADDRESS)
+	[ $id -lt $own ] || [ -z "$IP" ] && own=99	# no built-in address to fall back on
+	[ -z "$a" ] && [ $own = 99 ] && a=dhcp
+	case "$a" in
+	dhcp) udhcpc -i wlan0 -n -t 6 -T 2 -s /sbin/lease -x hostname:AD7000W > /tmp/dhcp.log 2>&1 && reach && return;;
+	*.*) use $a && reach && return;;
+	esac
+	[ $own = 99 ] && return 1
+	[ -n "$STRICT" ] && [ -n "$a" ] && return 1	# a trial must not pass by way of the built-in address
+	killall udhcpc 2>/dev/null
+	use $IP 255.255.255.0 $GW; reach
+}
+join() {
+	ifconfig wlan0 up || { say "radio does not start"; return 1; }
+	(umask 077; networks > /tmp/wpa.conf); chown 0:101 /tmp/wpa.conf; chmod 640 /tmp/wpa.conf
+	jail wifi wpa_supplicant -Dwext -iwlan0 -c/tmp/wpa.conf > /tmp/wpa.log 2>&1 &
+	n=0; until grep -q EVENT-CONNECTED /tmp/wpa.log; do n=$((n+1)); [ $n -gt 60 ] && { say "not joined"; return 2; }; sleep 1; done
+	id=$(sed -n 's/.*EVENT-CONNECTED.*\[id=\([0-9]*\).*/\1/p' /tmp/wpa.log | tail -n 1); echo $id > /tmp/netid
+	address || { say "network $id: router does not answer"; return 3; }
+	say "joined network $id"
+}
+stop() { killall udhcpc wpa_supplicant 2>/dev/null; sleep 1; ifconfig wlan0 0.0.0.0 2>/dev/null; ifconfig wlan0 down 2>/dev/null; }
+case "$1" in
+join) join;;
+rejoin) say "connecting again"; stop; join;;
+reload) say "restarting the radio"; stop; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /sys/bus/platform/devices/30000000.wifi/restart; sleep 2; join;;
+esac

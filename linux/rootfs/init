@@ -1,0 +1,11 @@
+#!/bin/sh
+# Start of the modern system. The programs are on a read-only file system in the flash; only /tmp and /dev are in memory.
+# Nothing in /tmp can be run, and programs do not see those of other users. If such an option is refused: without it.
+export PATH=/bin:/sbin
+N=nosuid,nodev,noexec
+mount -t proc -o $N,hidepid=2 proc /proc || mount -t proc proc /proc
+mount -t sysfs -o $N sys /sys || mount -t sysfs sys /sys
+mount -t tmpfs -o $N,mode=755,size=6m tmp /tmp || mount -t tmpfs tmp /tmp
+mount -o remount,nosuid,noexec /dev
+start > /dev/kmsg 2>&1 < /dev/null &
+exec keeper

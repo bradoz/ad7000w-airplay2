@@ -1,0 +1,17 @@
+{
+ "linux": {
+  "version": "6.18.71",
+  "sha256": "d11c81147c62c5e79497a5b21c53e157cc76ffca768b677f52d8433664896536",
+  "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-VERSION.tar.xz"
+ },
+ "dropbear": {
+  "version": "2026.95",
+  "sha256": "931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36",
+  "url": "https://matt.ucc.asn.au/dropbear/releases/dropbear-VERSION.tar.bz2"
+ },
+ "busybox": {
+  "version": "1.36.1",
+  "sha256": "b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314",
+  "url": "https://busybox.net/downloads/busybox-VERSION.tar.bz2"
+ }
+}

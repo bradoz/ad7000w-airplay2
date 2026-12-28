@@ -1,0 +1,46 @@
+#!/bin/sh
+# Every step that works moves the deadline for the return to the updater (see tools/keeper.c). Its output is in dmesg.
+. /etc/net.conf
+keeper 90
+V=$(cat /etc/version)
+echo "start: running"
+mkdir -p /dev/pts; mount -t devpts devpts /dev/pts
+ifconfig lo 127.0.0.1
+# the receiver's ports 319 and 320 (time) without root; no detours through the network; no messages for other users
+cd /proc/sys; echo 319 > net/ipv4/ip_unprivileged_port_start; echo 2 > kernel/kptr_restrict
+for d in net/ipv4/conf/*; do echo 0 > $d/accept_redirects; echo 0 > $d/send_redirects; echo 0 > $d/accept_source_route; echo 1 > $d/rp_filter; done
+cd /
+conf load
+boardlink > /dev/null 2>&1 &
+# the address the factory stored in the flash, behind the mark "0CAM"; OTHER if it is not there
+factory() {
+	[ "$(devmem 0x40010084 32)" = 0x4D414330 ] || return 1
+	{ devmem 0x40010088 32; devmem 0x4001008C 32; } | sed 's/0x\(..\)\(..\)\(..\)\(..\)/\4:\3:\2:\1/' | tr '\n' : | cut -c1-17
+}
+[ "$MAC" = factory ] && { MAC=$(factory) || MAC=$OTHER; }
+MAC=$(echo $MAC | sed 's/0x//g; s/,/:/g')
+ifconfig wlan0 hw ether $MAC
+[ "$(cat /sys/class/net/wlan0/address)" = "$(echo $MAC | tr A-F a-f)" ] || echo "start: WRONG MAC ADDRESS"
+keeper 180
+n=0
+wifi join || while :; do
+	n=$((n+1)); echo "start: no Wi-Fi"
+	# a router that is off must not send an image that works to the updater; another image gets one more chance
+	if [ "$(conf get GOOD)" = "$V" ]; then
+		[ $n -gt 20 ] && keeper restart
+		keeper +300; tell joining
+	else
+		[ $n -gt 1 ] && exit
+	fi
+	wifi reload && break
+	sleep 15
+done
+keeper +600
+[ -e /etc/telnet ] && telnetd -l /bin/sh
+[ -e /etc/ssh/keys_only ] && S=-s || S=
+(while :; do dropbear -F $S -r /etc/ssh/host_key -D /etc/ssh; sleep 5; done > /tmp/ssh.log 2>&1) &
+echo "start: network up"
+[ "$(conf get GOOD)" = "$V" ] || { conf set GOOD "$V"; conf save; }
+tell connected "$(cat /tmp/ip)"
+receiver &
+exec watch_network

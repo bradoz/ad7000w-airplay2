@@ -1,0 +1,8 @@
+#!/bin/sh
+# What udhcpc calls with the address it got.
+case "$1" in
+bound|renew)
+	ifconfig wlan0 $ip netmask ${subnet:-255.255.255.0} up
+	while route del default 2>/dev/null; do :; done
+	r=${router%% *}; route add default gw ${r:-$serverid}; echo ${r:-$serverid} > /tmp/gw; echo $ip > /tmp/ip;;
+esac

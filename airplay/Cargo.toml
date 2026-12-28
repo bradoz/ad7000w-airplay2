@@ -1,0 +1,35 @@
+[package]
+name = "airplay"
+version = "0.1.0"
+edition = "2024"
+license = "MIT AND LGPL-3.0-or-later" # shairplay is LGPL
+description = "AirPlay 1/2 receiver for the Philips AD7000W on Linux 2.6.24"
+publish = false
+
+[dependencies]
+shairplay = { git = "https://github.com/pawlowskialex/shairplay-rust", rev = "675f0c5e0482a4441e0ee23e5e50f0fc3333d96d", default-features = false, features = ["ap2-core", "fairplay", "ptp-timestamps"] }
+zd1-aac = { git = "https://github.com/pawlowskialex/zd1", rev = "589b1a18db616b18e01cf3293fe80a9ac6abd04c" }
+zd1-compat = { git = "https://github.com/pawlowskialex/zd1", rev = "589b1a18db616b18e01cf3293fe80a9ac6abd04c" }
+tokio = { version = "1", features = ["rt", "macros", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+libc = "0.2"
+
+# library.sh puts it there, with shairplay-relay.patch
+[patch."https://github.com/pawlowskialex/shairplay-rust"]
+shairplay = { path = "../shairplay" }
+
+# Small: the program lives in RAM. The decoders and ciphers at full speed.
+[profile.module]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+[profile.module.package]
+zd1-aac = { opt-level = 3 }
+shairplay = { opt-level = 3 }
+aes = { opt-level = 3 }
+chacha20 = { opt-level = 3 }
+poly1305 = { opt-level = 3 }

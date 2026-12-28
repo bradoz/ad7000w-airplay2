@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/* BridgeCo DM860/DM870 */
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	interrupt-parent = <&intc>;
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,arm926ej-s";
+			reg = <0>;
+		};
+	};
+
+	timer_clk: clock-80000000 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <80000000>;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		uart1: serial@b1001000 {
+			compatible = "bridgeco,dm870-uart";
+			reg = <0xb1001000 0x1000>;
+			interrupts = <22>;
+			status = "disabled";
+		};
+
+		wifi: wifi@30000000 {
+			compatible = "bridgeco,dm870-wild";
+			reg = <0x30000000 0x20000>, <0x30200000 0x100000>, <0xe0007000 0x100>, <0xe0013000 0x100>;
+			reg-names = "sram", "mac", "clocks", "pads";
+			interrupts = <15>;
+			status = "disabled";
+		};
+
+		sound: sound@e000a000 {
+			compatible = "bridgeco,dm870-i2s-out";
+			/* port 2, common, FIFOs, clocks, DMA, on-chip memory: in this order */
+			reg = <0xe000a000 0x100>, <0xe0010000 0x100>, <0xe0012000 0x100>, <0xe0007000 0x900>,
+			      <0xb5000000 0x10000>, <0x00400000 0x10000>;
+			interrupts = <12>;
+			status = "disabled";
+		};
+
+		intc: interrupt-controller@ffff0000 {
+			compatible = "bridgeco,dm870-intc";
+			reg = <0xffff0000 0x200>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			/* 07: the timer, 01: all other lines, 7f: empty. Places as in the vendor kernel */
+			bridgeco,slots = [7f 07 7f 7f 7f 7f 01 7f];
+		};
+
+		timer@ffff0200 {
+			compatible = "bridgeco,dm870-timer";
+			reg = <0xffff0200 0x40>;
+			interrupts = <7>;
+			clocks = <&timer_clk>;
+		};
+
+		watchdog@ffff0200 {
+			compatible = "bridgeco,dm870-wdt";
+			reg = <0xffff0200 0x40>, <0xb1005000 0xc>;
+			clocks = <&timer_clk>;
+		};
+	};
+};

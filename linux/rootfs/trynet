@@ -1,0 +1,19 @@
+#!/bin/sh
+# trynet [NUMBER]: use the network settings in /tmp/settings.try, and save them if the router answers (over network NUMBER, if
+# given). Otherwise back to those before. The result goes to /tmp/net.result.
+S=/tmp/settings
+mkdir /tmp/net.busy 2>/dev/null || exit			# one at a time
+sleep 2						# the menu says goodbye first
+keeper +600
+cp $S $S.old; mv $S.try $S
+if STRICT=1 wifi rejoin && { [ -z "$1" ] || [ "$(cat /tmp/netid)" = "$1" ]; }; then
+	conf save && echo "The last network change worked and is saved." > /tmp/net.result
+else
+	mv $S.old $S
+	echo "The last network change did not work. The settings before it are back." > /tmp/net.result
+	keeper +600; wifi rejoin || wifi reload
+fi
+rm -f $S.old
+tell connected "$(cat /tmp/ip)"
+killall airplay 2>/dev/null			# it announces the address
+rm -r /tmp/net.busy

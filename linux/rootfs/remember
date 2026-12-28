@@ -1,0 +1,22 @@
+#!/bin/sh
+# remember [now | keep]: put what the receiver learned into the settings: the last volume, the devices that paired and the
+# Apple home. Saving stops all programs for a second or two, so without "now" only after half a minute without music,
+# or at once when a device or the home is new: losing that would leave the Home app with a speaker that does not know it.
+# "keep" only notes it in /tmp/settings. The receiver, which has few rights, writes these files: take nothing but what looks right.
+Q=/tmp/quiet; R=/tmp/run
+[ -r $R/state ] && read -r s v < $R/state || exit 0
+case "$v" in [0-9]|[1-9][0-9]|100) ;; *) exit 0;; esac
+sum=$(cat $R/state $R/pairings $R/home /tmp/settings 2>/dev/null | md5sum)
+new() { [ -e $R/$2 ] && [ "$(sort $R/$2)" != "$(conf get $1 | grep . | sort)" ]; }
+if [ -z "$1" ] && ! new PAIRED pairings && ! new HOME home; then
+	[ "$s" = stopped ] || { echo 0 > $Q; exit 0; }
+	n=$(($(cat $Q 2>/dev/null)+1)); echo $n > $Q
+	[ $n -gt 3 ] && [ "$sum" != "$(cat $Q.sum 2>/dev/null)" ] || exit 0
+fi
+[ -n "$(conf get VOLUME)" ] || conf set LAST $v
+again() { conf del $1; grep -E "$2" $R/$3 2>/dev/null | head -n $4 | sed "s/^/$1=/" >> /tmp/settings; }
+[ -e $R/pairings ] && again PAIRED '^[0-9a-f]{2,120} [0-9a-f]{64} [01]$' pairings 16
+[ -e $R/home ] && again HOME '^[01] [01]$' home 1
+[ "$1" = keep ] && exit
+conf save			# writes nothing if nothing is new
+cat $R/state $R/pairings $R/home /tmp/settings 2>/dev/null | md5sum > $Q.sum

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Keep the AirPlay receiver running, as its own user and with the saved settings. Its log: /tmp/airplay.log
+L=/tmp/airplay.log
+touch $L
+while [ ! -e /tmp/leaving ]; do
+	[ "$(wc -c < $L)" -gt 100000 ] && : > $L
+	remember keep
+	rm -rf /tmp/run; mkdir -m 700 /tmp/run		# new, because the receiver may write there
+	V=$(conf get VOLUME); [ -n "$V" ] || V=$(conf get LAST 25)
+	set -- --state /tmp/run/state --name "$(conf get NAME "${NAME:-Fidelio}")" --volume $V --loudest "$(conf get LOUDEST 0)"
+	if [ -n "$(conf get PIN)" ]; then
+		conf get PIN > /tmp/run/pin; set -- "$@" --pin /tmp/run/pin
+	else
+		conf get HOME | grep . > /tmp/run/home; set -- "$@" --home /tmp/run/home
+	fi
+	conf get PAIRED | grep . > /tmp/run/pairings; set -- "$@" --pairings /tmp/run/pairings
+	chown -R 100:100 /tmp/run
+	jail receiver airplay "$@" >> $L 2>&1
+	echo "$(cut -d' ' -f1 /proc/uptime) receiver ended: $?" >> $L
+	sleep 3
+done

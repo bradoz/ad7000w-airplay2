@@ -1,0 +1,12 @@
+#!/bin/sh
+# update FILE MD5: write FILE, made by tools/appimage.py, over the running system and restart into it. After a failure or a
+# power cut Philips' updater starts instead. FILE must be in /tmp.
+[ "$(md5sum < "$1" | cut -d' ' -f1)" = "$2" ] || { echo "update: wrong checksum, nothing written"; exit 1; }
+remember now
+touch /tmp/leaving
+killall receiver airplay watch_network 2>/dev/null
+T=/sys/module/sulu_wdt/parameters/to_updater; [ -e $T ] && echo Y > $T	# watch_network may have said no
+mount -o remount,exec /tmp
+cp /sbin/norapp /tmp/norapp || exit 1
+keeper +300
+exec /tmp/norapp "$1" write restart

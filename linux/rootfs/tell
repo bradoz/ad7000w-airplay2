@@ -1,0 +1,13 @@
+#!/bin/sh
+# tell connected IP | joining | playing | stopped | volume 0..240: tell the main board, in the stock firmware's words.
+L=/tmp/link
+view() { echo "m 71 <view id=\"status\">~  <icon id=\"play\">$1</icon>~  <icon id=\"shuffle\">empty</icon>~  <icon id=\"repeat\">empty</icon>~  <value id=\"busy\" min=\"0\" max=\"1\">$2</value>~</view>" > $L; }
+case "$1" in
+joining) echo "v 56 0.0.0.0" > $L; echo "f 50 30 32" > $L;;
+connected) echo "v 56 $2" > $L; echo "f 50 32 32" > $L; view empty 0;;
+playing) echo "x 64 03 01 01 00" > $L; echo "f 227 02 00" > $L; view empty 1; view play 0;;
+stopped) echo "f 227 03 00" > $L; view empty 0;;
+volume)	# never louder than 100 for now: 40 was far too loud
+	[ $2 -lt 100 ] && set -- volume 100
+	echo "x 64 03 03 01 $(printf %02x $2)" > $L;;
+esac

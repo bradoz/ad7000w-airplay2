@@ -1,0 +1,29 @@
+#!/bin/sh
+# While the router answers, the return to the updater stays 10 minutes away. When it stops answering: connect again, then
+# restart the radio, again and again. An image that was once on the network (GOOD, see start) never goes to the updater for
+# that; it restarts now and then. After ten minutes such an image also restarts after a hang, instead of going to the updater.
+bad=0; trusted=
+T=/sys/module/sulu_wdt/parameters/to_updater
+good() { [ "$(conf get GOOD)" = "$(cat /etc/version)" ]; }
+while [ ! -e /tmp/leaving ]; do
+	if [ -e /tmp/net.busy ]; then
+		bad=0; sleep 3
+	elif ping -c 1 -W 2 "$(cat /tmp/gw)" > /dev/null 2>&1; then
+		[ $bad -gt 0 ] && echo "$(cut -d' ' -f1 /proc/uptime) router answers again after $bad" >> /tmp/wifi.log
+		bad=0
+		[ -e /tmp/leaving ] || keeper +600
+		remember
+		[ -z "$trusted" ] && [ -e $T ] && [ $(cut -d. -f1 /proc/uptime) -gt 600 ] && good && echo N > $T && trusted=1
+		sleep 10
+	else
+		bad=$((bad+1))
+		[ $((bad%12)) = 6 ] && good && keeper +600
+		[ $bad -gt 300 ] && good && keeper restart
+		case $((bad%12)) in
+		3|4|5) sleep 1;;
+		6) tell joining; wifi rejoin && tell connected "$(cat /tmp/ip)";;
+		0) wifi reload && tell connected "$(cat /tmp/ip)";;
+		*) sleep 2;;
+		esac
+	fi
+done
